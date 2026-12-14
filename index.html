@@ -24,7 +24,8 @@ button.on{background:#e5383b;border-color:#e5383b;color:#fff}
 .row{display:flex;gap:8px;flex-wrap:wrap}
 .row>*{flex:1}
 main{display:grid;place-items:center;padding:16px}
-canvas{height:calc(100vh - 32px);max-width:100%;aspect-ratio:9/16;border-radius:12px;background:#000;cursor:pointer}
+canvas{height:calc(100vh - 32px);max-width:100%;aspect-ratio:9/16;border-radius:12px;background:#000;cursor:pointer;touch-action:none;user-select:none;-webkit-user-select:none}
+button{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 #status{font-size:13px;color:var(--acc)}
 #dl{display:flex;flex-direction:column;gap:4px}
 #dl a{color:var(--acc);font-size:13px;word-break:break-all}
@@ -74,7 +75,7 @@ kbd{background:#262a33;border:1px solid var(--line);border-radius:4px;padding:0 
 
   <section>
     <h2>2. Items à classer</h2>
-    <p class="hint">Un item par ligne (texte), et/ou des images (le nom du fichier devient le nom de l'item).</p>
+    <p class="hint">Un joueur par ligne : <b>Nom</b> ou <b>Nom | PAYS | POSTE</b> (ex : Zidane | FRA | MIL). Une image nommée comme un joueur (ex : <i>Mbappé.png</i>) remplace sa carte.</p>
     <textarea id="txt">Mbappé
 Haaland
 Vinicius Jr
@@ -143,10 +144,13 @@ let actx = null, adest = null;
 const setStatus = m => { $('status').textContent = m; $('mstatus').textContent = m; };
 
 // ---------- état ----------
-let detector = null, lastVideoTime = -1;
+let detector = null, lastVideoTime = -1, makeDetector = null, lastDetect = 0, detErr = 0;
+const DETECT_MS = 50; // détection 20 fois/s : largement assez (le lissage fait le reste), économise la batterie
 // x,y,w = position affichée (lissée) ; tx,ty,tw = cible venant du détecteur
-const face = { x: W / 2, y: 650, w: 380, tx: W / 2, ty: 650, tw: 380, last: -1e9, fresh: true };
-const LOCK_MS = 1000;   // on reste verrouillé sur la même tête pendant 1 s si elle disparaît
+const face = { x: W / 2, y: 650, w: 380, tx: W / 2, ty: 650, tw: 380, last: -1e9, fresh: true, challenger: 0, switchUntil: 0, sc: 0 };
+const LOST_MS = 600;    // tête perdue : le carré reste figé 0,6 s avant d'aller sur une autre
+const SWITCH_MS = 250;  // une autre tête doit être nettement "principale" pendant 0,25 s pour qu'on bascule
+const TAU_SWITCH = 0.09; // vitesse du glissement lors d'un changement de tête (rapide)
 const TAU_POS = 0.22;   // lissage position (s) : plus grand = plus lent / plus stable
 const TAU_SIZE = 0.8;   // lissage taille (s) : très lent pour que le carré ne "respire" pas
 let prevT = 0;
@@ -191,10 +195,24 @@ async function startCam() {
     try { s = await navigator.mediaDevices.getUserMedia({ video: vc, audio: ac }); }
     catch (e) { if (!ac) throw e; s = await navigator.mediaDevices.getUserMedia({ video: vc, audio: false }); setStatus('Micro indisponible : vidéo sans son.'); }
     video.srcObject = s; await video.play();
+    keepAwake();
+    s.getVideoTracks()[0].onended = () => setStatus('Caméra coupée. Touche 🔄 ou « Caméra » pour la relancer.');
     await listCams();
     setStatus(detector ? (isPhone ? 'Prêt. Appuie sur Lancer.' : 'Caméra OK. Appuie sur Espace pour lancer.') : 'Caméra OK. Chargement du suivi du visage…');
   } catch (e) { console.error(e); setStatus('Caméra refusée ou indisponible : ' + e.message); }
 }
+
+let wakeLock = null;
+async function keepAwake() { // empêche l'écran du téléphone de s'éteindre pendant le tournage
+  try { if ('wakeLock' in navigator && document.visibilityState === 'visible') wakeLock = await navigator.wakeLock.request('screen'); } catch { }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState !== 'visible' || video !== camEl || !camEl.srcObject) return;
+  keepAwake();
+  // retour dans l'appli (après un appel, une notif…) : si la caméra a été coupée, on la relance
+  if (camEl.srcObject.getVideoTracks().some(t => t.readyState === 'ended')) startCam();
+  else camEl.play().catch(() => { });
+});
 
 // ---------- vidéo importée ----------
 function ensureAudio() { // le son de la vidéo part dans l'enregistrement ET dans tes enceintes
@@ -228,37 +246,57 @@ async function loadDetector() {
       baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite', delegate },
       runningMode: 'VIDEO', minDetectionConfidence: 0.5
     });
+    makeDetector = make;
     try { detector = await make('GPU'); } catch (e) { console.warn('GPU KO, passage en CPU', e); detector = await make('CPU'); }
     if (video.srcObject) setStatus('Prêt. Appuie sur Espace pour lancer.');
   } catch (e) { console.error(e); setStatus('Suivi du visage indisponible (' + (e.message || e) + '). Ouvre la page dans Chrome/Safari avec Internet, pas dans un aperçu de fichier.'); }
 }
 function cover() { // cadrage "cover" de la webcam dans le 9:16
-  const vw = video.videoWidth, vh = video.videoHeight, s = Math.max(W / vw, H / vh);
+  const vw = video.videoWidth || W, vh = video.videoHeight || H, s = Math.max(W / vw, H / vh);
   return { s, dx: (W - vw * s) / 2, dy: (H - vh * s) / 2 };
 }
 function track(now) {
-  if (!detector || video.readyState < 2 || video.currentTime === lastVideoTime) return;
-  lastVideoTime = video.currentTime;
-  const ds = detector.detectForVideo(video, now).detections || [];
+  if (!detector || video.readyState < 2 || !video.videoWidth || video.currentTime === lastVideoTime) return;
+  if (now - lastDetect < DETECT_MS) return;
+  lastVideoTime = video.currentTime; lastDetect = now;
+  let ds;
+  try { ds = detector.detectForVideo(video, now).detections || []; detErr = 0; }
+  catch (e) { // le détecteur a planté : après 5 erreurs de suite on le recrée en mode CPU
+    if (++detErr === 5 && makeDetector) { const old = detector; detector = null; try { old.close(); } catch { } makeDetector('CPU').then(d => detector = d).catch(() => setStatus('Suivi du visage arrêté.')); }
+    return;
+  }
   const { s, dx, dy } = cover(), mir = $('mirror').checked;
-  // boîte du détecteur -> coordonnées du canvas (centre X, haut du crâne Y, largeur)
+  // boîte du détecteur -> canvas (centre X, haut du crâne Y, largeur) + score "tête principale"
   const cs = ds.map(({ boundingBox: b }) => {
-    const x = dx + (b.originX + b.width / 2) * s;
-    return { x: mir ? W - x : x, y: dy + (b.originY - b.height * 0.35) * s, w: b.width * s };
+    let x = dx + (b.originX + b.width / 2) * s; if (mir) x = W - x;
+    const w = b.width * s;
+    return { x, y: dy + (b.originY - b.height * 0.35) * s, w, score: w * (1 - 0.6 * Math.abs(x - W / 2) / W) };
   });
+  const best = cs.reduce((a, c) => !a || c.score > a.score ? c : a, null);
+  // la tête qu'on suit déjà = la plus proche de la cible actuelle (si elle n'est pas trop loin)
+  let cur = null, dmin = Infinity;
+  for (const c of cs) {
+    const r = c.w / face.tw; if (r < 0.65 || r > 1.55) continue; // taille trop différente = pas la même personne
+    const d = Math.hypot(c.x - face.tx, c.y - face.ty); if (d < dmin) { dmin = d; cur = c; }
+  }
+  if (dmin > face.tw * 0.9) cur = null; // trop loin = pas la même personne
+
   let pick = null;
-  if (now - face.last < LOCK_MS) {
-    // verrouillé : seulement la tête la plus proche de celle suivie, et pas trop loin
-    let best = Infinity;
-    for (const c of cs) { const d = Math.hypot(c.x - face.tx, c.y - face.ty); if (d < best) { best = d; pick = c; } }
-    if (best > face.tw * 1.5) pick = null; // trop loin = quelqu'un d'autre : on ignore
-  } else if (cs.length) {
-    pick = cs.reduce((a, c) => c.w > a.w ? c : a); // pas de verrou : la plus grosse tête (= la plus proche)
-    face.fresh = true;
+  // tête perdue : on attend 0,6 s si une tête aussi importante est là, sinon 2,5 s (ex : main devant le visage, petite tête au fond)
+  const waitMs = best && best.score > face.sc * 0.6 ? LOST_MS : 2500;
+  if (face.fresh || now - face.last > waitMs) { pick = best; if (pick) face.fresh = true; }
+  else if (cur) {
+    pick = cur;
+    if (best && best !== cur && best.score > cur.score * 1.25) { // une autre tête devient la principale
+      if (!face.challenger) face.challenger = now;
+      if (now - face.challenger >= SWITCH_MS) { pick = best; face.switchUntil = now + 450; face.sc = best.score; face.challenger = 0; face.tx = best.x; face.ty = best.y; face.tw = best.w; face.last = now; return; }
+    } else face.challenger = 0;
+  } else if (best && now - face.last > 150 && best.score > face.sc * 0.6) { // tête suivie disparue, une autre tête aussi importante est là : on y va
+    face.switchUntil = now + 450; face.sc = best.score; face.tx = best.x; face.ty = best.y; face.tw = best.w; face.last = now; face.challenger = 0; return;
   }
   if (!pick) return; // rien de fiable : le carré reste où il est
-  if (face.fresh) { // première accroche : on se place direct, sans glisser depuis l'ancienne position
-    Object.assign(face, { x: pick.x, y: pick.y, w: pick.w, tx: pick.x, ty: pick.y, tw: pick.w, fresh: false });
+  if (face.fresh) { // première accroche : on se place direct
+    Object.assign(face, { x: pick.x, y: pick.y, w: pick.w, tx: pick.x, ty: pick.y, tw: pick.w, fresh: false, challenger: 0 });
   } else {
     // zone morte : on ignore les micro-variations du détecteur (c'est elles qui font trembler)
     const dz = face.tw * 0.07;
@@ -266,11 +304,12 @@ function track(now) {
     if (Math.abs(pick.y - face.ty) > dz) face.ty = pick.y - Math.sign(pick.y - face.ty) * dz;
     if (Math.abs(pick.w / face.tw - 1) > 0.1) face.tw = pick.w;
   }
-  face.last = now;
+  face.sc = pick.score; face.last = now;
 }
-function smoothFace(now) { // appelé à chaque image : glisse en douceur vers la cible
+function smoothFace(now) { // à chaque image : glisse vers la cible (vite pendant un changement de tête)
   const dt = Math.min(0.1, (now - prevT) / 1000); prevT = now;
-  const kp = 1 - Math.exp(-dt / TAU_POS), ks = 1 - Math.exp(-dt / TAU_SIZE);
+  const sw = now < face.switchUntil;
+  const kp = 1 - Math.exp(-dt / (sw ? TAU_SWITCH : TAU_POS)), ks = 1 - Math.exp(-dt / (sw ? TAU_SWITCH : TAU_SIZE));
   face.x += (face.tx - face.x) * kp; face.y += (face.ty - face.y) * kp; face.w += (face.tw - face.w) * ks;
 }
 function headCard() {
@@ -279,78 +318,174 @@ function headCard() {
 }
 
 // ---------- dessin ----------
-function wrapText(text, maxW, maxH, size0) {
-  for (let size = size0; size > 18; size -= 4) {
-    ctx.font = `${size}px "Lilita One", Impact, sans-serif`;
+// Optimisation : chaque carte est dessinée UNE fois dans un petit canvas (cache), puis juste copiée
+// à chaque image. Les cases + le titre sont aussi pré-rendus et redessinés seulement quand ils changent.
+const CB = 512, CM = 56, CS = CB + CM * 2; // taille de base d'une carte + marge pour l'ombre
+const cardCache = new WeakMap();
+let fontReady = false;
+
+function wrapText(g, text, maxW, maxH, size0) {
+  for (let size = size0; size > 18; size -= 3) {
+    g.font = `${size}px "Lilita One", Impact, sans-serif`;
     const words = text.split(/\s+/), lines = []; let line = '';
     for (const w of words) {
       const t = line ? line + ' ' + w : w;
-      if (ctx.measureText(t).width > maxW && line) { lines.push(line); line = w; } else line = t;
+      if (g.measureText(t).width > maxW && line) { lines.push(line); line = w; } else line = t;
     }
     lines.push(line);
-    if (lines.length * size * 1.05 <= maxH && lines.every(l => ctx.measureText(l).width <= maxW)) return { lines, size };
+    if (lines.length * size * 1.05 <= maxH && lines.every(l => g.measureText(l).width <= maxW)) return { lines, size };
   }
   return { lines: [text], size: 18 };
 }
-function drawCard(it, cx, cy, sz) {
-  if (!it || sz < 2) return;
-  const x = cx - sz / 2, y = cy - sz / 2, col = $('color').value;
-  ctx.save();
-  ctx.shadowColor = 'rgba(0,0,0,.45)'; ctx.shadowBlur = sz * .08; ctx.shadowOffsetY = sz * .03;
-  const g = ctx.createLinearGradient(x, y, x + sz, y + sz);
-  g.addColorStop(0, shade(col, .45)); g.addColorStop(1, shade(col, -.15));
-  ctx.fillStyle = g; ctx.beginPath(); ctx.roundRect(x, y, sz, sz, sz * .06); ctx.fill();
-  ctx.shadowColor = 'transparent';
-  ctx.lineWidth = Math.max(2, sz * .015); ctx.strokeStyle = 'rgba(255,255,255,.45)'; ctx.stroke();
-  ctx.clip();
-  const pad = sz * .08, inner = sz - pad * 2;
-  if (it.img) { // image en "contain"
-    const r = Math.min(inner / it.img.naturalWidth, inner / it.img.naturalHeight);
+
+// drapeaux dessinés en code (formes simplifiées)
+const FLAGS = {
+  FRA: ['v', '#0055a4', '#fff', '#ef4135'], BEL: ['v', '#111', '#fdda24', '#ef3340'], ITA: ['v', '#009246', '#fff', '#ce2b37'],
+  IRL: ['v', '#169b62', '#fff', '#ff883e'], CIV: ['v', '#f77f00', '#fff', '#009e60'], NGA: ['v', '#008751', '#fff', '#008751'],
+  GER: ['h', '#111', '#dd0000', '#ffce00'], NED: ['h', '#ae1c28', '#fff', '#21468b'], EGY: ['h', '#ce1126', '#fff', '#111'],
+  COL: ['co'], ESP: ['es'], POR: ['pt'], ARG: ['ar'], BRA: ['br'], ENG: ['en'], NOR: ['nordic', '#ba0c2f', '#fff', '#00205b'],
+  DEN: ['nordic', '#c8102e', '#fff'], SWE: ['nordic', '#006aa7', '#fecc02'], JPN: ['jp'], SEN: ['v', '#00853f', '#fdef42', '#e31b23'],
+  MAR: ['ma'], ALG: ['dz'], POL: ['pl'], CRO: ['h', '#ff0000', '#fff', '#171796'], URU: ['h', '#fff', '#0038a8', '#fff']
+};
+function drawFlag(g, code, x, y, w, h) {
+  const f = FLAGS[code];
+  g.save(); g.beginPath(); g.roundRect(x, y, w, h, h * .12); g.clip();
+  const rect = (c, a, b, cw, ch) => { g.fillStyle = c; g.fillRect(a, b, cw, ch); };
+  if (!f) { rect('rgba(0,0,0,.55)', x, y, w, h); g.fillStyle = '#fff'; g.font = `${h * .55}px "Lilita One", Impact, sans-serif`; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(code, x + w / 2, y + h / 2); }
+  else if (f[0] === 'v') for (let i = 0; i < 3; i++) rect(f[i + 1], x + i * w / 3, y, w / 3 + 1, h);
+  else if (f[0] === 'h') for (let i = 0; i < 3; i++) rect(f[i + 1], x, y + i * h / 3, w, h / 3 + 1);
+  else if (f[0] === 'es') { rect('#aa151b', x, y, w, h); rect('#f1bf00', x, y + h / 4, w, h / 2); }
+  else if (f[0] === 'co') { rect('#fcd116', x, y, w, h / 2); rect('#003893', x, y + h / 2, w, h / 4); rect('#ce1126', x, y + h * .75, w, h / 4); }
+  else if (f[0] === 'pt') { rect('#da291c', x, y, w, h); rect('#046a38', x, y, w * .4, h); g.fillStyle = '#ffe900'; g.beginPath(); g.arc(x + w * .4, y + h / 2, h * .2, 0, 7); g.fill(); }
+  else if (f[0] === 'ar') { rect('#75aadb', x, y, w, h); rect('#fff', x, y + h / 3, w, h / 3); g.fillStyle = '#f6b40e'; g.beginPath(); g.arc(x + w / 2, y + h / 2, h * .12, 0, 7); g.fill(); }
+  else if (f[0] === 'br') { rect('#009c3b', x, y, w, h); g.fillStyle = '#ffdf00'; g.beginPath(); g.moveTo(x + w * .08, y + h / 2); g.lineTo(x + w / 2, y + h * .1); g.lineTo(x + w * .92, y + h / 2); g.lineTo(x + w / 2, y + h * .9); g.fill(); g.fillStyle = '#002776'; g.beginPath(); g.arc(x + w / 2, y + h / 2, h * .22, 0, 7); g.fill(); }
+  else if (f[0] === 'en') { rect('#fff', x, y, w, h); rect('#ce1124', x, y + h * .4, w, h * .2); rect('#ce1124', x + w / 2 - h * .1, y, h * .2, h); }
+  else if (f[0] === 'nordic') { const cx = x + w * .36; rect(f[1], x, y, w, h); rect(f[2], x, y + h * .38, w, h * .24); rect(f[2], cx - h * .12, y, h * .24, h); if (f[3]) { rect(f[3], x, y + h * .44, w, h * .12); rect(f[3], cx - h * .06, y, h * .12, h); } }
+  else if (f[0] === 'pl') { rect('#fff', x, y, w, h / 2); rect('#dc143c', x, y + h / 2, w, h / 2); }
+  else if (f[0] === 'jp') { rect('#fff', x, y, w, h); g.fillStyle = '#bc002d'; g.beginPath(); g.arc(x + w / 2, y + h / 2, h * .3, 0, 7); g.fill(); }
+  else if (f[0] === 'ma') { rect('#c1272d', x, y, w, h); g.strokeStyle = '#006233'; g.lineWidth = h * .06; star(g, x + w / 2, y + h / 2, h * .28); g.stroke(); }
+  else if (f[0] === 'dz') { rect('#006233', x, y, w / 2, h); rect('#fff', x + w / 2, y, w / 2, h); g.fillStyle = '#d21034'; g.beginPath(); g.arc(x + w / 2, y + h / 2, h * .28, 0, 7); g.fill(); g.fillStyle = '#fff'; g.beginPath(); g.arc(x + w / 2 + h * .08, y + h / 2, h * .23, 0, 7); g.fill(); }
+  g.restore();
+  g.strokeStyle = 'rgba(255,255,255,.7)'; g.lineWidth = 3; g.beginPath(); g.roundRect(x, y, w, h, h * .12); g.stroke();
+}
+function star(g, cx, cy, r) { g.beginPath(); for (let i = 0; i < 5; i++) { const a = -Math.PI / 2 + i * 4 * Math.PI / 5; g[i ? 'lineTo' : 'moveTo'](cx + Math.cos(a) * r, cy + Math.sin(a) * r); } g.closePath(); }
+
+function renderCard(g, it, col) {
+  const x = CM, y = CM, s = CB, cx = x + s / 2;
+  g.save();
+  g.shadowColor = 'rgba(0,0,0,.45)'; g.shadowBlur = s * .08; g.shadowOffsetY = s * .03;
+  const gr = g.createLinearGradient(x, y, x + s, y + s);
+  gr.addColorStop(0, shade(col, .45)); gr.addColorStop(1, shade(col, -.2));
+  g.fillStyle = gr; g.beginPath(); g.roundRect(x, y, s, s, s * .07); g.fill();
+  g.shadowColor = 'transparent';
+  g.lineWidth = s * .018; g.strokeStyle = 'rgba(255,255,255,.55)'; g.stroke();
+  g.clip();
+  if (it.img) { // image importée : en "contain"
+    const pad = s * .06, inner = s - pad * 2, r = Math.min(inner / it.img.naturalWidth, inner / it.img.naturalHeight);
     const w = it.img.naturalWidth * r, h = it.img.naturalHeight * r;
-    ctx.drawImage(it.img, cx - w / 2, cy - h / 2, w, h);
-  } else {
-    const { lines, size } = wrapText(it.name.toUpperCase(), inner, inner, sz * .2);
-    ctx.fillStyle = '#fff'; ctx.strokeStyle = 'rgba(0,0,0,.55)'; ctx.lineWidth = size * .12; ctx.lineJoin = 'round';
-    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    const lh = size * 1.05, y0 = cy - (lines.length - 1) * lh / 2;
-    lines.forEach((l, i) => { ctx.strokeText(l, cx, y0 + i * lh); ctx.fillText(l, cx, y0 + i * lh); });
+    g.imageSmoothingQuality = 'high';
+    g.drawImage(it.img, cx - w / 2, y + s / 2 - h / 2, w, h);
+  } else { // carte joueur illustrée
+    const glow = g.createRadialGradient(cx, y + s * .38, 0, cx, y + s * .38, s * .5);
+    glow.addColorStop(0, 'rgba(255,255,255,.45)'); glow.addColorStop(1, 'rgba(255,255,255,0)');
+    g.fillStyle = glow; g.fillRect(x, y, s, s);
+    // rayures diagonales légères
+    g.strokeStyle = 'rgba(255,255,255,.08)'; g.lineWidth = s * .03;
+    for (let i = -s; i < s * 2; i += s * .09) { g.beginPath(); g.moveTo(x + i, y); g.lineTo(x + i - s, y + s); g.stroke(); }
+    // silhouette (tête + épaules)
+    g.fillStyle = 'rgba(20,20,30,.38)';
+    g.beginPath(); g.arc(cx, y + s * .36, s * .13, 0, 7); g.fill();
+    g.beginPath(); g.moveTo(cx - s * .3, y + s * .74); g.quadraticCurveTo(cx - s * .28, y + s * .5, cx, y + s * .5);
+    g.quadraticCurveTo(cx + s * .28, y + s * .5, cx + s * .3, y + s * .74); g.closePath(); g.fill();
+    // poste (haut gauche) + drapeau (haut droite)
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    if (it.pos) {
+      g.fillStyle = 'rgba(0,0,0,.45)'; g.beginPath(); g.roundRect(x + s * .06, y + s * .06, s * .26, s * .13, s * .065); g.fill();
+      g.fillStyle = '#fff'; g.font = `${s * .085}px "Lilita One", Impact, sans-serif`; g.fillText(it.pos, x + s * .19, y + s * .127);
+    }
+    if (it.nat) drawFlag(g, it.nat, x + s * .66, y + s * .06, s * .28, s * .18);
+    // bandeau nom
+    g.fillStyle = 'rgba(0,0,0,.5)'; g.fillRect(x, y + s * .74, s, s * .26);
+    const { lines, size } = wrapText(g, it.name.toUpperCase(), s * .9, s * .22, s * .13);
+    g.fillStyle = '#fff'; g.strokeStyle = 'rgba(0,0,0,.6)'; g.lineWidth = size * .12; g.lineJoin = 'round';
+    const lh = size * 1.05, y0 = y + s * .87 - (lines.length - 1) * lh / 2;
+    lines.forEach((l, i) => { g.strokeText(l, cx, y0 + i * lh); g.fillText(l, cx, y0 + i * lh); });
   }
-  ctx.restore();
+  g.restore();
+}
+function cardCanvas(it) {
+  const key = $('color').value + fontReady;
+  const c = cardCache.get(it);
+  if (c && c.key === key) return c.cv;
+  const cv2 = document.createElement('canvas'); cv2.width = cv2.height = CS;
+  renderCard(cv2.getContext('2d'), it, $('color').value);
+  cardCache.set(it, { key, cv: cv2 });
+  return cv2;
+}
+function drawCard(g, it, cx, cy, sz) {
+  if (!it || !(sz > 2)) return;
+  const d = CS * sz / CB;
+  g.drawImage(cardCanvas(it), cx - d / 2, cy - d / 2, d, d);
 }
 function slotRect(i) {
   const gap = 8, S = Math.min(150, (H - 340) / N - gap), total = N * (S + gap) - gap;
   return { x: 50, y: (H - total) / 2 + i * (S + gap), s: S };
 }
-function drawSlots() {
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  for (let i = 0; i < N; i++) {
-    const r = slotRect(i), cx = r.x + r.s / 2, cy = r.y + r.s / 2;
-    ctx.fillStyle = 'rgba(25,35,55,.45)';
-    ctx.beginPath(); ctx.roundRect(r.x, r.y, r.s, r.s, 8); ctx.fill();
-    if (hover === i && phase === 'ready' && !slots[i]) { ctx.lineWidth = 6; ctx.strokeStyle = $('color').value; ctx.stroke(); }
-    if (slots[i]) {
-      drawCard(slots[i], cx, cy, r.s);
-      ctx.font = `${r.s * .3}px "Lilita One", Impact, sans-serif`;
-      ctx.lineWidth = 8; ctx.strokeStyle = '#000'; ctx.fillStyle = '#fff';
-      ctx.strokeText(i + 1, r.x + r.s * .8, r.y + r.s * .8); ctx.fillText(i + 1, r.x + r.s * .8, r.y + r.s * .8);
-    } else {
-      ctx.font = `${r.s * .66}px "Lilita One", Impact, sans-serif`;
-      ctx.fillStyle = '#fff'; ctx.shadowColor = 'rgba(0,0,0,.5)'; ctx.shadowBlur = 10;
-      ctx.fillText(i + 1, cx, cy + r.s * .04); ctx.shadowColor = 'transparent';
+// calque fixe : titre + colonne de cases (pré-rendu)
+const ov = document.createElement('canvas'); ov.width = W; ov.height = H;
+const og = ov.getContext('2d'); let ovKey = '';
+function drawOverlay() {
+  const title = $('title').value.trim(), col = $('color').value, showSlots = phase !== 'idle';
+  const key = [title, col, showSlots, N, hover, phase === 'ready', fontReady, slots.map(s => s ? s.id : '-').join()].join('|');
+  if (key !== ovKey) {
+    ovKey = key; og.clearRect(0, 0, W, H);
+    og.textAlign = 'center'; og.textBaseline = 'middle'; og.lineJoin = 'round';
+    if (title) {
+      og.font = '76px "Lilita One", Impact, sans-serif'; og.lineWidth = 14; og.strokeStyle = '#000'; og.fillStyle = '#fff';
+      og.strokeText(title, W / 2, 95, W - 80); og.fillText(title, W / 2, 95, W - 80);
+    }
+    if (showSlots) for (let i = 0; i < N; i++) {
+      const r = slotRect(i), cx = r.x + r.s / 2, cy = r.y + r.s / 2;
+      og.fillStyle = 'rgba(25,35,55,.45)'; og.beginPath(); og.roundRect(r.x, r.y, r.s, r.s, 8); og.fill();
+      if (hover === i && phase === 'ready' && !slots[i]) { og.lineWidth = 6; og.strokeStyle = col; og.stroke(); }
+      if (slots[i]) {
+        drawCard(og, slots[i], cx, cy, r.s);
+        og.font = `${r.s * .4}px "Lilita One", Impact, sans-serif`; og.lineWidth = 9; og.strokeStyle = '#000'; og.fillStyle = '#fff';
+        og.strokeText(i + 1, cx, cy - r.s * .06); og.fillText(i + 1, cx, cy - r.s * .06);
+      } else {
+        og.font = `${r.s * .66}px "Lilita One", Impact, sans-serif`;
+        og.fillStyle = '#fff'; og.shadowColor = 'rgba(0,0,0,.5)'; og.shadowBlur = 10;
+        og.fillText(i + 1, cx, cy + r.s * .04); og.shadowColor = 'transparent';
+      }
     }
   }
-}
-function drawTitle() {
-  const t = $('title').value.trim(); if (!t) return;
-  ctx.font = '76px "Lilita One", Impact, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.lineWidth = 14; ctx.lineJoin = 'round'; ctx.strokeStyle = '#000'; ctx.fillStyle = '#fff';
-  ctx.strokeText(t, W / 2, 95, W - 80); ctx.fillText(t, W / 2, 95, W - 80);
+  ctx.drawImage(ov, 0, 0);
 }
 
 // ---------- logique du jeu ----------
+const norm = s => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[_-]+/g, ' ').trim();
+const DB = { // pays + poste par défaut pour quelques joueurs connus (modifiable dans la liste)
+  'mbappe': ['FRA', 'ATT'], 'haaland': ['NOR', 'ATT'], 'vinicius jr': ['BRA', 'ATT'], 'bellingham': ['ENG', 'MIL'],
+  'messi': ['ARG', 'ATT'], 'ronaldo': ['POR', 'ATT'], 'lamine yamal': ['ESP', 'ATT'], 'salah': ['EGY', 'ATT'],
+  'kane': ['ENG', 'ATT'], 'de bruyne': ['BEL', 'MIL'], 'dembele': ['FRA', 'ATT'], 'griezmann': ['FRA', 'ATT'],
+  'saliba': ['FRA', 'DEF'], 'maignan': ['FRA', 'GB'], 'rodri': ['ESP', 'MIL'], 'pedri': ['ESP', 'MIL'],
+  'van dijk': ['NED', 'DEF'], 'hakimi': ['MAR', 'DEF'], 'neymar': ['BRA', 'ATT'], 'lewandowski': ['POL', 'ATT'],
+  'musiala': ['GER', 'MIL'], 'wirtz': ['GER', 'MIL'], 'saka': ['ENG', 'ATT'], 'foden': ['ENG', 'MIL'], 'olise': ['FRA', 'ATT']
+};
+let uid = 0;
 function buildItems() {
-  const txt = $('txt').value.split('\n').map(s => s.trim()).filter(Boolean).map(name => ({ name, img: null }));
-  return [...imgItems, ...txt];
+  // une ligne = "Nom" ou "Nom | PAYS | POSTE" (ex : "Zidane | FRA | MIL")
+  const items = $('txt').value.split('\n').map(l => l.trim()).filter(Boolean).map(l => {
+    const [name, nat, pos] = l.split('|').map(p => p.trim());
+    const d = DB[norm(name)] || [];
+    return { id: ++uid, name, nat: (nat || d[0] || '').toUpperCase(), pos: (pos || d[1] || '').toUpperCase(), img: null };
+  });
+  // une image dont le nom de fichier = un nom de la liste remplace ce joueur ; sinon elle est ajoutée
+  for (const im of imgItems) {
+    const hit = items.find(it => !it.img && norm(it.name) === norm(im.name));
+    if (hit) hit.img = im.img; else items.push({ id: ++uid, name: im.name, nat: '', pos: '', img: im.img });
+  }
+  return items;
 }
 function start() {
   const all = buildItems();
@@ -361,6 +496,14 @@ function start() {
   slots = Array(N).fill(null); history = []; fly = null; current = null;
   next(performance.now());
 }
+let armT = 0;
+function startSafe() {
+  const busy = phase !== 'idle' && phase !== 'done';
+  if (!busy || performance.now() - armT < 2500) { armT = 0; labelStart(); start(); return; }
+  armT = performance.now(); labelStart('Rejouer ?'); setStatus('Partie en cours : appuie encore pour recommencer.');
+  setTimeout(() => labelStart(), 2500);
+}
+function labelStart(t = 'Lancer') { $('startBtn').textContent = t; $('mStart').textContent = t; }
 function next(now) {
   if (!queue.length) { phase = 'done'; current = null; setStatus('Classement terminé ! Espace pour rejouer.'); return; }
   if ($('rollOn').checked) { phase = 'rolling'; roll.until = now + 1300; roll.next = 0; }
@@ -382,45 +525,49 @@ function undo() {
 }
 
 // ---------- boucle de rendu ----------
+let frameErr = 0;
 function frame(now) {
+  try { render(now); }
+  catch (e) { if (frameErr++ < 3) console.error(e); } // une erreur ne doit jamais figer le filtre
+  requestAnimationFrame(frame);
+}
+function render(now) {
   track(now);
   smoothFace(now);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
-  if (video.readyState >= 2) {
+  if (video.readyState >= 2 && video.videoWidth) {
     const { s, dx, dy } = cover();
+    if (dx > 0 || dy > 0) { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); }
     if ($('mirror').checked) ctx.setTransform(-1, 0, 0, 1, W, 0);
     ctx.drawImage(video, dx, dy, video.videoWidth * s, video.videoHeight * s);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
   } else {
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
     ctx.fillStyle = '#666'; ctx.font = '48px system-ui'; ctx.textAlign = 'center';
-    ctx.fillText('Importe une vidéo ou active la webcam', W / 2, H / 2);
+    ctx.fillText('Importe une vidéo ou active la caméra', W / 2, H / 2);
   }
-  drawTitle();
-  if (phase !== 'idle') drawSlots();
+  drawOverlay();
 
   const h = headCard();
   if (phase === 'rolling') {
     if (now >= roll.until) { current = queue.shift(); phase = 'ready'; pop = now; }
     else {
-      if (now >= roll.next) { // tirage qui ralentit
-        // on ne fait défiler que les items pas encore classés
+      if (now >= roll.next) { // tirage qui ralentit, uniquement parmi les items pas encore classés
         const rest = pool.filter(it => !slots.includes(it));
         let r; do { r = rest[Math.random() * rest.length | 0]; } while (rest.length > 1 && r === roll.shown);
         roll.shown = r;
         const left = roll.until - now;
         roll.next = now + (left < 350 ? 180 : left < 700 ? 120 : 70);
       }
-      drawCard(roll.shown, h.x, h.y, h.sz * .92);
+      drawCard(ctx, roll.shown, h.x, h.y, h.sz * .92);
     }
   }
-  if (phase === 'ready') drawCard(current, h.x, h.y, h.sz * easeOutBack(Math.min(1, (now - pop) / 260)));
+  if (phase === 'ready') drawCard(ctx, current, h.x, h.y, h.sz * easeOutBack(Math.min(1, (now - pop) / 260)));
   if (fly) {
     const t = Math.min(1, (now - fly.t0) / 420), e = easeInOut(t), r = slotRect(fly.i);
-    drawCard(fly.item, lerp(fly.x, r.x + r.s / 2, e), lerp(fly.y, r.y + r.s / 2, e), lerp(fly.sz, r.s, e));
+    drawCard(ctx, fly.item, lerp(fly.x, r.x + r.s / 2, e), lerp(fly.y, r.y + r.s / 2, e), lerp(fly.sz, r.s, e));
     if (t >= 1) { slots[fly.i] = fly.item; history.push(fly.i); fly = null; next(now); }
   }
-  requestAnimationFrame(frame);
 }
 
 // ---------- enregistrement ----------
@@ -441,13 +588,16 @@ async function toggleRec() {
   $('mShare').hidden = true;
   const types = ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
   const mime = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
-  const r = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12e6 });
+  let r;
+  try { r = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12e6 }); }
+  catch (e) { try { r = new MediaRecorder(stream); } catch (e2) { setStatus('Enregistrement impossible sur ce navigateur : ' + e2.message); owned.forEach(t => t.stop()); return; } }
   const chunks = [];
   r.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
   r.onstop = () => {
     owned.forEach(t => t.stop()); // on ne coupe pas la piste audio de la vidéo (réutilisée)
     if (fromClip) clip.pause();
     const type = r.mimeType || 'video/webm', ext = type.includes('mp4') ? 'mp4' : 'webm';
+    if (!chunks.length) { rec = null; setRecUI(false); setStatus('Enregistrement vide : réessaie.'); return; }
     const blob = new Blob(chunks, { type }), name = `blind-ranking-${Date.now()}.${ext}`;
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = name; a.textContent = '⬇ ' + name;
@@ -482,7 +632,7 @@ clip.ontimeupdate = () => { if (clip.duration) $('seek').value = clip.currentTim
 clip.onplay = () => { $('playBtn').textContent = '⏸ Pause'; };
 clip.onpause = () => { $('playBtn').textContent = '▶ Lecture'; };
 $('cam').onchange = () => camEl.srcObject && startCam();
-$('startBtn').onclick = start;
+$('startBtn').onclick = startSafe;
 $('undoBtn').onclick = undo;
 $('recBtn').onclick = toggleRec;
 $('imgs').onchange = async e => {
@@ -499,12 +649,12 @@ function slotAt(e) {
   for (let i = 0; i < N; i++) { const r = slotRect(i); if (x >= r.x && x <= r.x + r.s && y >= r.y && y <= r.y + r.s) return i; }
   return -1;
 }
-cv.onclick = e => {
+cv.onpointerdown = e => {
   if ($('aside').classList.contains('open')) { $('aside').classList.remove('open'); return; } // tap hors du panneau = fermer
   const i = slotAt(e); if (i >= 0) place(i);
 };
 // boutons du mode téléphone
-$('mStart').onclick = start;
+$('mStart').onclick = startSafe;
 $('mUndo').onclick = undo;
 $('mRec').onclick = toggleRec;
 $('setBtn').onclick = () => $('aside').classList.toggle('open');
@@ -514,13 +664,13 @@ cv.onmouseleave = () => { hover = -1; };
 document.addEventListener('keydown', e => {
   if (e.target.matches('input, textarea, select')) return;
   if (/^[0-9]$/.test(e.key)) { place(e.key === '0' ? 9 : +e.key - 1); e.preventDefault(); }
-  else if (e.key === ' ') { if (phase === 'idle' || phase === 'done') start(); e.preventDefault(); }
+  else if (e.key === ' ') { startSafe(); e.preventDefault(); }
   else if (e.key === 'z' || e.key === 'Z' || e.key === 'Backspace') undo();
   else if (e.key === 'r' || e.key === 'R') toggleRec();
   else if (e.key === 'p' || e.key === 'P') playPause();
 });
 
-document.fonts.load('80px "Lilita One"').catch(() => { });
+document.fonts.load('80px "Lilita One"').then(() => { fontReady = true; }).catch(() => { });
 loadDetector();
 if (isPhone) startCam(); // sur téléphone on ouvre directement la caméra
 requestAnimationFrame(frame);
