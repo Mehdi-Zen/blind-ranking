@@ -100,6 +100,8 @@ De Bruyne</textarea>
       <label>Couleur <input type="color" id="color" value="#f7a21b"></label>
     </div>
     <input type="text" id="title" placeholder="Titre à l'écran (optionnel)" style="margin-top:8px">
+    <label style="margin-top:8px">Qualité vidéo
+      <select id="fps"><option value="60" selected>60 images/s (fluide)</option><option value="30">30 images/s (vieux téléphone)</option></select></label>
     <label style="margin-top:8px"><input type="checkbox" id="rollOn" checked> Animation de tirage</label>
     <label><input type="checkbox" id="rand" checked> Ordre aléatoire (sinon ordre de la liste)</label>
     <label><input type="checkbox" id="mic" checked> Micro (mode caméra)</label>
@@ -187,7 +189,7 @@ async function startCam() {
     if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop());
     const id = $('cam').value;
     $('mirror').checked = id ? true : facing === 'user'; // miroir seulement en selfie
-    const vc = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+    const vc = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: +$('fps').value } };
     if (id) vc.deviceId = { exact: id }; else vc.facingMode = facing;
     // on demande le micro en même temps que la caméra (une seule autorisation, plus fiable sur iPhone)
     const ac = $('mic').checked ? { echoCancellation: true, noiseSuppression: true } : false;
@@ -196,13 +198,15 @@ async function startCam() {
     catch (e) { if (!ac) throw e; s = await navigator.mediaDevices.getUserMedia({ video: vc, audio: false }); setStatus('Micro indisponible : vidéo sans son.'); }
     video.srcObject = s; await video.play();
     keepAwake();
+    camFps = Math.round(s.getVideoTracks()[0].getSettings().frameRate || 0); // cadence réellement donnée par la caméra
     s.getVideoTracks()[0].onended = () => setStatus('Caméra coupée. Touche 🔄 ou « Caméra » pour la relancer.');
     await listCams();
-    setStatus(detector ? (isPhone ? 'Prêt. Appuie sur Lancer.' : 'Caméra OK. Appuie sur Espace pour lancer.') : 'Caméra OK. Chargement du suivi du visage…');
+    const fpsInfo = camFps ? ` Caméra : ${camFps} i/s.` : '';
+    setStatus((detector ? (isPhone ? 'Prêt. Appuie sur Lancer.' : 'Caméra OK. Appuie sur Espace pour lancer.') : 'Caméra OK. Chargement du suivi du visage…') + fpsInfo);
   } catch (e) { console.error(e); setStatus('Caméra refusée ou indisponible : ' + e.message); }
 }
 
-let wakeLock = null;
+let wakeLock = null, camFps = 0;
 async function keepAwake() { // empêche l'écran du téléphone de s'éteindre pendant le tournage
   try { if ('wakeLock' in navigator && document.visibilityState === 'visible') wakeLock = await navigator.wakeLock.request('screen'); } catch { }
 }
@@ -577,7 +581,8 @@ let rec = null;
 async function toggleRec() {
   if (rec) { rec.stop(); return; }
   const fromClip = video === clip;
-  const stream = cv.captureStream(30), owned = [...stream.getTracks()];
+  const fps = +$('fps').value;
+  const stream = cv.captureStream(fps), owned = [...stream.getTracks()];
   if (fromClip) {
     await actx.resume();
     adest.stream.getAudioTracks().forEach(t => stream.addTrack(t));
@@ -591,7 +596,7 @@ async function toggleRec() {
   const types = ['video/mp4;codecs=avc1.42E01E,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm'];
   const mime = types.find(t => MediaRecorder.isTypeSupported(t)) || '';
   let r;
-  try { r = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12e6 }); }
+  try { r = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: fps >= 60 ? 25e6 : 14e6 }); } // débit élevé : moins de compression
   catch (e) { try { r = new MediaRecorder(stream); } catch (e2) { setStatus('Enregistrement impossible sur ce navigateur : ' + e2.message); owned.forEach(t => t.stop()); return; } }
   const chunks = [];
   r.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
@@ -634,6 +639,7 @@ clip.ontimeupdate = () => { if (clip.duration) $('seek').value = clip.currentTim
 clip.onplay = () => { $('playBtn').textContent = '⏸ Pause'; };
 clip.onpause = () => { $('playBtn').textContent = '▶ Lecture'; };
 $('cam').onchange = () => camEl.srcObject && startCam();
+$('fps').onchange = () => { if (video === camEl && camEl.srcObject) startCam(); }; // relance la caméra à la nouvelle cadence
 $('startBtn').onclick = startSafe;
 $('undoBtn').onclick = undo;
 $('recBtn').onclick = toggleRec;
