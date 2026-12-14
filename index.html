@@ -380,11 +380,13 @@ function renderCard(g, it, col) {
   g.shadowColor = 'transparent';
   g.lineWidth = s * .018; g.strokeStyle = 'rgba(255,255,255,.55)'; g.stroke();
   g.clip();
-  if (it.img) { // image importée : en "contain"
-    const pad = s * .06, inner = s - pad * 2, r = Math.min(inner / it.img.naturalWidth, inner / it.img.naturalHeight);
+  if (it.img) { // image importée : remplit TOUTE la case (recadrée au centre si elle n'est pas carrée)
+    const r = Math.max(s / it.img.naturalWidth, s / it.img.naturalHeight);
     const w = it.img.naturalWidth * r, h = it.img.naturalHeight * r;
     g.imageSmoothingQuality = 'high';
     g.drawImage(it.img, cx - w / 2, y + s / 2 - h / 2, w, h);
+    g.lineWidth = s * .02; g.strokeStyle = 'rgba(255,255,255,.55)'; // liseré par-dessus l'image
+    g.beginPath(); g.roundRect(x, y, s, s, s * .07); g.stroke();
   } else { // carte joueur illustrée
     const glow = g.createRadialGradient(cx, y + s * .38, 0, cx, y + s * .38, s * .5);
     glow.addColorStop(0, 'rgba(255,255,255,.45)'); glow.addColorStop(1, 'rgba(255,255,255,0)');
@@ -537,7 +539,7 @@ function render(now) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   if (video.readyState >= 2 && video.videoWidth) {
     const { s, dx, dy } = cover();
-    if (dx > 0 || dy > 0) { ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); }
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H); // toujours effacer (sinon traînées si la vidéo n'a pas encore d'image)
     if ($('mirror').checked) ctx.setTransform(-1, 0, 0, 1, W, 0);
     ctx.drawImage(video, dx, dy, video.videoWidth * s, video.videoHeight * s);
     ctx.setTransform(1, 0, 0, 1, 0, 0);
