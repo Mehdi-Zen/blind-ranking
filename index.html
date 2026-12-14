@@ -144,7 +144,12 @@ const setStatus = m => { $('status').textContent = m; $('mstatus').textContent =
 
 // ---------- état ----------
 let detector = null, lastVideoTime = -1;
-const face = { x: W / 2, y: 650, w: 380, seen: false }; // haut de la tête (lissé)
+// x,y,w = position affichée (lissée) ; tx,ty,tw = cible venant du détecteur
+const face = { x: W / 2, y: 650, w: 380, tx: W / 2, ty: 650, tw: 380, last: -1e9, fresh: true };
+const LOCK_MS = 1000;   // on reste verrouillé sur la même tête pendant 1 s si elle disparaît
+const TAU_POS = 0.22;   // lissage position (s) : plus grand = plus lent / plus stable
+const TAU_SIZE = 0.8;   // lissage taille (s) : très lent pour que le carré ne "respire" pas
+let prevT = 0;
 let imgItems = [];                 // {name, img}
 let N = 10, slots = [], history = [];
 let queue = [], current = null, phase = 'idle'; // idle | rolling | ready | flying | done
@@ -173,7 +178,7 @@ async function listCams() {
 }
 async function startCam() {
   try {
-    clip.pause(); video = camEl; lastVideoTime = -1; face.seen = false;
+    clip.pause(); video = camEl; lastVideoTime = -1; face.last = -1e9; face.fresh = true;
     $('vidCtl').hidden = true;
     if (video.srcObject) video.srcObject.getTracks().forEach(t => t.stop());
     const id = $('cam').value;
@@ -204,7 +209,7 @@ async function loadClip(f) {
   ensureAudio();
   clip.src = URL.createObjectURL(f);
   await new Promise(r => clip.onloadeddata = r);
-  video = clip; lastVideoTime = -1; face.seen = false;
+  video = clip; lastVideoTime = -1; face.last = -1e9; face.fresh = true;
   $('mirror').checked = false; $('vidCtl').hidden = false;
   setStatus(`Vidéo chargée (${clip.videoWidth}×${clip.videoHeight}, ${clip.duration.toFixed(1)} s). Lecture puis Espace pour lancer le classement.`);
 }
@@ -235,20 +240,38 @@ function track(now) {
   if (!detector || video.readyState < 2 || video.currentTime === lastVideoTime) return;
   lastVideoTime = video.currentTime;
   const ds = detector.detectForVideo(video, now).detections || [];
-  if (!ds.length) { face.seen = false; return; }
   const { s, dx, dy } = cover(), mir = $('mirror').checked;
-  const toCanvas = b => { const x = dx + (b.originX + b.width / 2) * s; return mir ? W - x : x; };
-  // plusieurs visages : on garde celui qui était suivi (le plus proche), sinon le plus grand
-  const d = face.seen
-    ? ds.reduce((a, c) => Math.abs(toCanvas(c.boundingBox) - face.x) < Math.abs(toCanvas(a.boundingBox) - face.x) ? c : a)
-    : ds.reduce((a, c) => c.boundingBox.width > a.boundingBox.width ? c : a);
-  const b = d.boundingBox;
-  let cx = dx + (b.originX + b.width / 2) * s;
-  if ($('mirror').checked) cx = W - cx;
-  const top = dy + (b.originY - b.height * 0.35) * s; // la box s'arrête au front : on remonte jusqu'au crâne
-  const k = face.seen ? 0.35 : 1;                    // lissage anti-tremblement
-  face.x += (cx - face.x) * k; face.y += (top - face.y) * k; face.w += (b.width * s - face.w) * k;
-  face.seen = true;
+  // boîte du détecteur -> coordonnées du canvas (centre X, haut du crâne Y, largeur)
+  const cs = ds.map(({ boundingBox: b }) => {
+    const x = dx + (b.originX + b.width / 2) * s;
+    return { x: mir ? W - x : x, y: dy + (b.originY - b.height * 0.35) * s, w: b.width * s };
+  });
+  let pick = null;
+  if (now - face.last < LOCK_MS) {
+    // verrouillé : seulement la tête la plus proche de celle suivie, et pas trop loin
+    let best = Infinity;
+    for (const c of cs) { const d = Math.hypot(c.x - face.tx, c.y - face.ty); if (d < best) { best = d; pick = c; } }
+    if (best > face.tw * 1.5) pick = null; // trop loin = quelqu'un d'autre : on ignore
+  } else if (cs.length) {
+    pick = cs.reduce((a, c) => c.w > a.w ? c : a); // pas de verrou : la plus grosse tête (= la plus proche)
+    face.fresh = true;
+  }
+  if (!pick) return; // rien de fiable : le carré reste où il est
+  if (face.fresh) { // première accroche : on se place direct, sans glisser depuis l'ancienne position
+    Object.assign(face, { x: pick.x, y: pick.y, w: pick.w, tx: pick.x, ty: pick.y, tw: pick.w, fresh: false });
+  } else {
+    // zone morte : on ignore les micro-variations du détecteur (c'est elles qui font trembler)
+    const dz = face.tw * 0.07;
+    if (Math.abs(pick.x - face.tx) > dz) face.tx = pick.x - Math.sign(pick.x - face.tx) * dz;
+    if (Math.abs(pick.y - face.ty) > dz) face.ty = pick.y - Math.sign(pick.y - face.ty) * dz;
+    if (Math.abs(pick.w / face.tw - 1) > 0.1) face.tw = pick.w;
+  }
+  face.last = now;
+}
+function smoothFace(now) { // appelé à chaque image : glisse en douceur vers la cible
+  const dt = Math.min(0.1, (now - prevT) / 1000); prevT = now;
+  const kp = 1 - Math.exp(-dt / TAU_POS), ks = 1 - Math.exp(-dt / TAU_SIZE);
+  face.x += (face.tx - face.x) * kp; face.y += (face.ty - face.y) * kp; face.w += (face.tw - face.w) * ks;
 }
 function headCard() {
   const sz = clamp(face.w * 1.05, 220, 560);
@@ -361,6 +384,7 @@ function undo() {
 // ---------- boucle de rendu ----------
 function frame(now) {
   track(now);
+  smoothFace(now);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
   if (video.readyState >= 2) {
